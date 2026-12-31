@@ -1,13 +1,22 @@
 {
   "name": "日本旅遊雙語地圖",
   "short_name": "日本雙語地圖",
-  "description": "輕量化日本旅遊雙語地圖 PWA，一鍵切換繁體中文與日文原名地標。",
+  "description": "輕量化日本旅遊雙語地圖 PWA，支援中／日地標切換、地點搜尋、自訂景點管理與 Google Maps 連結匯入。",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#f6f7f9",
   "theme_color": "#d94136",
+  "share_target": {
+    "action": "./",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  },
   "icons": [
     {
       "src": "./icons/icon.svg",

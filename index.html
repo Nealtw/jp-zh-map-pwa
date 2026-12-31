@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#d94136" />
-  <meta name="description" content="輕量化日本旅遊雙語地圖 PWA，一鍵即時切換繁體中文與日文原名地標。" />
+  <meta name="description" content="輕量化日本旅遊雙語地圖 PWA，支援中／日地標切換、地點搜尋、自訂景點管理與 Google Maps 連結匯入。" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="日本雙語地圖" />
@@ -28,47 +28,84 @@
     <!-- Full-viewport Map Container -->
     <div id="map" role="application" aria-label="日本雙語旅遊地圖"></div>
 
-    <!-- Top-Left: Saved Places Quick Toggle -->
-    <div class="floating-top-left">
-      <button
-        id="places-toggle"
-        type="button"
-        class="pill-btn"
-        aria-expanded="false"
-        aria-controls="places-drawer"
-      >
-        <span class="pill-icon" aria-hidden="true">📍</span>
-        <span id="places-toggle-label">景點</span>
-        <span id="places-count" class="badge">0</span>
-      </button>
-    </div>
+    <!-- Top Floating Bar: Search + Bilingual Toggle -->
+    <header class="top-bar">
+      <div class="search-row">
+        <div class="search-box">
+          <span class="search-icon" aria-hidden="true">🔍</span>
+          <input
+            id="search-input"
+            type="search"
+            class="search-input"
+            placeholder="搜尋日本地點、車站或自訂景點..."
+            autocomplete="off"
+            enterkeyhint="search"
+            aria-label="搜尋地點"
+          />
+          <button
+            id="search-clear"
+            type="button"
+            class="search-clear-btn"
+            aria-label="清除搜尋"
+            hidden
+          >
+            ✕
+          </button>
+        </div>
 
-    <!-- Top-Right: Floating Bilingual Toggle (中 / 日) -->
-    <div class="floating-top-right">
-      <div
-        id="lang-toggle"
-        class="lang-toggle"
-        role="group"
-        aria-label="地圖語言切換"
-      >
-        <button
-          type="button"
-          class="lang-btn active"
-          data-lang="zh"
-          aria-pressed="true"
+        <!-- Floating Bilingual Toggle (中 / 日) -->
+        <div
+          id="lang-toggle"
+          class="lang-toggle"
+          role="group"
+          aria-label="地圖語言切換"
         >
-          中
+          <button
+            type="button"
+            class="lang-btn active"
+            data-lang="zh"
+            aria-pressed="true"
+          >
+            中
+          </button>
+          <button
+            type="button"
+            class="lang-btn"
+            data-lang="ja"
+            aria-pressed="false"
+          >
+            日
+          </button>
+        </div>
+      </div>
+
+      <!-- Search Results Dropdown -->
+      <div id="search-results" class="search-results" role="listbox" hidden></div>
+
+      <!-- Quick Action Pills -->
+      <div class="quick-actions">
+        <button
+          id="places-toggle"
+          type="button"
+          class="pill-btn"
+          aria-expanded="false"
+          aria-controls="places-drawer"
+        >
+          <span class="pill-icon" aria-hidden="true">📍</span>
+          <span id="places-toggle-label">景點</span>
+          <span id="places-count" class="badge">0</span>
         </button>
+
         <button
+          id="gmaps-import-btn"
           type="button"
-          class="lang-btn"
-          data-lang="ja"
-          aria-pressed="false"
+          class="pill-btn"
         >
-          日
+          <span class="pill-icon" aria-hidden="true">🔗</span>
+          <span id="gmaps-btn-label">匯入 Google Maps</span>
         </button>
       </div>
-    </div>
+    </header>
 
     <!-- Places List Drawer -->
     <aside
@@ -79,19 +116,46 @@
     >
       <div class="drawer-header">
         <h2 id="drawer-title">自訂景點</h2>
-        <button
-          id="drawer-close"
-          type="button"
-          class="icon-close-btn"
-          aria-label="關閉景點清單"
-        >
-          ✕
-        </button>
+        <div class="drawer-header-actions">
+          <button
+            id="add-place-btn"
+            type="button"
+            class="small-accent-btn"
+          >
+            ＋ 新增
+          </button>
+          <button
+            id="drawer-close"
+            type="button"
+            class="icon-close-btn"
+            aria-label="關閉景點清單"
+          >
+            ✕
+          </button>
+        </div>
       </div>
+
+      <p id="drawer-hint" class="drawer-hint">提示：長按地圖任一處也可直接新增景點</p>
+
       <ul id="places-list" class="places-list"></ul>
+
+      <div class="drawer-footer">
+        <button id="export-json-btn" type="button" class="drawer-footer-btn">
+          匯出 JSON
+        </button>
+        <button id="import-json-btn" type="button" class="drawer-footer-btn">
+          匯入 JSON
+        </button>
+        <input
+          id="import-json-file"
+          type="file"
+          accept="application/json,.json"
+          hidden
+        />
+      </div>
     </aside>
 
-    <!-- Bottom Sheet for Selected Place -->
+    <!-- Bottom Sheet for Selected Place (Saved or Preview) -->
     <div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
     <section
       id="place-sheet"
@@ -118,7 +182,19 @@
         </button>
       </div>
       <p id="sheet-note" class="sheet-note"></p>
+      <p id="sheet-coords" class="sheet-coords"></p>
+
       <div class="sheet-actions">
+        <button
+          id="sheet-save-btn"
+          type="button"
+          class="secondary-action-btn"
+          hidden
+        >
+          <span aria-hidden="true">⭐</span>
+          <span id="sheet-save-label">加入自訂景點</span>
+        </button>
+
         <a
           id="sheet-nav-btn"
           class="nav-btn"
@@ -130,7 +206,160 @@
           <span id="sheet-nav-label">用 Google Maps 導航</span>
         </a>
       </div>
+
+      <div id="sheet-manage-actions" class="sheet-manage-actions" hidden>
+        <button id="sheet-edit-btn" type="button" class="ghost-btn">
+          ✏️ <span id="sheet-edit-label">編輯景點</span>
+        </button>
+        <button id="sheet-delete-btn" type="button" class="ghost-btn danger">
+          🗑️ <span id="sheet-delete-label">刪除</span>
+        </button>
+      </div>
     </section>
+
+    <!-- Add / Edit Place Modal -->
+    <div id="place-modal-backdrop" class="modal-backdrop" hidden>
+      <div
+        id="place-modal"
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="place-modal-title"
+      >
+        <div class="modal-header">
+          <h2 id="place-modal-title">新增自訂景點</h2>
+          <button
+            id="place-modal-close"
+            type="button"
+            class="icon-close-btn"
+            aria-label="關閉表單"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form id="place-form" class="modal-form">
+          <input id="place-id-input" type="hidden" />
+
+          <label class="form-field">
+            <span>中文名稱 *</span>
+            <input
+              id="place-name-zh"
+              type="text"
+              required
+              placeholder="例如：名古屋車站"
+            />
+          </label>
+
+          <label class="form-field">
+            <span>日文原名</span>
+            <input
+              id="place-name-ja"
+              type="text"
+              placeholder="例如：名古屋駅（選填）"
+            />
+          </label>
+
+          <label class="form-field">
+            <span>分類</span>
+            <input
+              id="place-category"
+              type="text"
+              placeholder="例如：美食・景點・購物"
+            />
+          </label>
+
+          <div class="form-row-2">
+            <label class="form-field">
+              <span>緯度 (lat) *</span>
+              <input
+                id="place-lat"
+                type="number"
+                step="any"
+                required
+                placeholder="35.1709"
+              />
+            </label>
+            <label class="form-field">
+              <span>經度 (lng) *</span>
+              <input
+                id="place-lng"
+                type="number"
+                step="any"
+                required
+                placeholder="136.9094"
+              />
+            </label>
+          </div>
+
+          <label class="form-field">
+            <span>備註</span>
+            <textarea
+              id="place-note"
+              rows="3"
+              placeholder="營業時間、必吃推薦、交通提醒..."
+            ></textarea>
+          </label>
+
+          <div class="modal-actions">
+            <button id="place-modal-cancel" type="button" class="ghost-btn">
+              取消
+            </button>
+            <button type="submit" class="nav-btn">
+              儲存景點
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Google Maps Link Import Modal -->
+    <div id="gmaps-modal-backdrop" class="modal-backdrop" hidden>
+      <div
+        id="gmaps-modal"
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="gmaps-modal-title"
+      >
+        <div class="modal-header">
+          <h2 id="gmaps-modal-title">匯入 Google Maps 地點</h2>
+          <button
+            id="gmaps-modal-close"
+            type="button"
+            class="icon-close-btn"
+            aria-label="關閉匯入視窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <form id="gmaps-form" class="modal-form">
+          <label class="form-field">
+            <span>貼上 Google Maps 分享連結或座標</span>
+            <textarea
+              id="gmaps-input"
+              rows="3"
+              required
+              placeholder="支援 https://maps.app.goo.gl/...、完整 google.com/maps 網址，或直接貼上 35.1709, 136.9094"
+            ></textarea>
+          </label>
+
+          <p class="modal-tip">
+            💡 Android 安裝 PWA 後，可直接在 Google Maps 按「分享 → 日本雙語地圖」推過來；iOS 可複製連結貼上，或用捷徑開啟 <code>?import=連結</code>。
+          </p>
+
+          <div class="modal-actions">
+            <button id="gmaps-modal-cancel" type="button" class="ghost-btn">
+              取消
+            </button>
+            <button id="gmaps-submit-btn" type="submit" class="nav-btn">
+              解析並定位
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
 
     <!-- Lightweight Status Toast -->
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

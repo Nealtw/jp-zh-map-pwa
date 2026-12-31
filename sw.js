@@ -1,4 +1,4 @@
-const CACHE_NAME = 'jp-zh-map-pwa-v1';
+const CACHE_NAME = 'jp-zh-map-pwa-v2';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -42,12 +42,17 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Skip caching high-volume vector tiles so storage stays lightweight
-  if (url.hostname === 'tiles.openfreemap.org') {
+  // Never cache Worker API, vector tiles, or third-party geocoding APIs
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.hostname === 'tiles.openfreemap.org' ||
+    url.hostname === 'photon.komoot.io' ||
+    url.hostname === 'nominatim.openstreetmap.org'
+  ) {
     return;
   }
 
-  // Network-first for places.json so updated spots appear immediately when online
+  // Network-first for places.json so updated default spots appear immediately when online
   if (url.origin === self.location.origin && url.pathname.endsWith('/data/places.json')) {
     event.respondWith(
       fetch(request)
@@ -59,6 +64,15 @@ self.addEventListener('fetch', (event) => {
           return response;
         })
         .catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // For navigation requests with query params (e.g. share_target ?url=... or ?import=...),
+  // fall back to cached index.html when offline.
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request).catch(() => caches.match('./index.html'))
     );
     return;
   }
