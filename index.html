@@ -21,7 +21,7 @@
     href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"
     crossorigin="anonymous"
   />
-  <link rel="stylesheet" href="./style.css?v=2" />
+  <link rel="stylesheet" href="./style.css?v=3" />
 </head>
 <body>
   <div id="app">
@@ -345,8 +345,12 @@
             ></textarea>
           </label>
 
+          <button id="gmaps-paste-btn" type="button" class="secondary-action-btn">
+            📋 從剪貼簿一鍵貼上並解析
+          </button>
+
           <p class="modal-tip">
-            💡 Android 安裝 PWA 後，可直接在 Google Maps 按「分享 → 日本雙語地圖」推過來；iOS 可複製連結貼上，或用捷徑開啟 <code>?import=連結</code>。
+            💡 在 Google Maps 按「分享 → 複製連結」後，回到這裡點上方「從剪貼簿一鍵貼上並解析」即可快速匯入（支援 <code>maps.app.goo.gl</code> 短網址與網頁版連結）。
           </p>
 
           <div class="modal-actions">
@@ -369,6 +373,6 @@
     src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"
     crossorigin="anonymous"
   ></script>
-  <script src="./app.js?v=2" defer></script>
+  <script src="./app.js?v=3" defer></script>
 </body>
 </html>

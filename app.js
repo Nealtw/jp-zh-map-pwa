@@ -140,6 +140,7 @@
   const gmapsModalCancel = document.getElementById('gmaps-modal-cancel');
   const gmapsForm = document.getElementById('gmaps-form');
   const gmapsInput = document.getElementById('gmaps-input');
+  const gmapsPasteBtn = document.getElementById('gmaps-paste-btn');
   const gmapsSubmitBtn = document.getElementById('gmaps-submit-btn');
 
   const toastEl = document.getElementById('toast');
@@ -839,6 +840,48 @@
     return match ? match[0] : '';
   }
 
+  function decodePlaceLabel(raw) {
+    if (!raw) return '';
+    let result = String(raw).replace(/\+/g, ' ');
+    for (let pass = 0; pass < 2; pass++) {
+      if (!/%[0-9A-Fa-f]{2}/.test(result)) break;
+      try {
+        const next = decodeURIComponent(result);
+        if (next === result) break;
+        result = next;
+      } catch {
+        break;
+      }
+    }
+    // Decode HTML numeric/named entities if present
+    if (result.includes('&')) {
+      const textarea = document.createElement('textarea');
+      textarea.innerHTML = result;
+      result = textarea.value;
+    }
+    // Repair UTF-8 bytes misread as Latin-1
+    let allLatin1 = true;
+    let hasHighByte = false;
+    for (let i = 0; i < result.length; i++) {
+      const code = result.charCodeAt(i);
+      if (code > 0xff) {
+        allLatin1 = false;
+        break;
+      }
+      if (code >= 0x80) hasHighByte = true;
+    }
+    if (allLatin1 && hasHighByte) {
+      try {
+        const bytes = new Uint8Array(result.length);
+        for (let i = 0; i < result.length; i++) bytes[i] = result.charCodeAt(i);
+        result = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch {
+        // keep original
+      }
+    }
+    return result.trim();
+  }
+
   function parseDirectCoordsOrUrl(rawText) {
     const trimmed = rawText.trim();
 
@@ -880,13 +923,13 @@
         if (m && (lat === null || lng === null)) {
           lat = parseFloat(m[1]);
           lng = parseFloat(m[2]);
-        } else if (!name && key === 'q' && !/^loc:/i.test(val)) {
-          name = val.trim();
+        } else if (!name && (key === 'q' || key === 'query') && !/^loc:/i.test(val)) {
+          name = decodePlaceLabel(val);
         }
       }
       const placeMatch = parsed.pathname.match(/\/maps\/place\/([^/]+)/);
       if (placeMatch && placeMatch[1]) {
-        const decoded = decodeURIComponent(placeMatch[1].replace(/\+/g, ' ')).trim();
+        const decoded = decodePlaceLabel(placeMatch[1]);
         if (decoded && !/^-?\d+(\.\d+)?,\s*-?\d+(\.\d+)?$/.test(decoded)) {
           name = decoded;
         }
@@ -1170,6 +1213,30 @@
   gmapsModalCancel.addEventListener('click', closeGmapsModal);
   gmapsModalBackdrop.addEventListener('click', (event) => {
     if (event.target === gmapsModalBackdrop) closeGmapsModal();
+  });
+
+  gmapsPasteBtn.addEventListener('click', async () => {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      showToast('此瀏覽器不支援自動讀取剪貼簿，請直接貼上到輸入框', 3000);
+      gmapsInput.focus();
+      return;
+    }
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!text) {
+        showToast('剪貼簿目前是空的', 2200);
+        return;
+      }
+      gmapsInput.value = text;
+      const direct = parseDirectCoordsOrUrl(text);
+      if (direct) {
+        closeGmapsModal();
+      }
+      await importGoogleMapsText(text);
+    } catch {
+      showToast('請允許剪貼簿權限，或直接長按貼上到輸入框', 3000);
+      gmapsInput.focus();
+    }
   });
 
   gmapsForm.addEventListener('submit', async (event) => {
