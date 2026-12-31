@@ -3,10 +3,9 @@
  * - Serves static PWA assets via env.ASSETS
  * - Provides /api/resolve-gmaps to:
  *   1. Expand Google Maps short links (including Android maps.app.goo.gl?g_st=ac)
- *   2. Extract exact coordinates from redirect Location headers, HTML staticmap/meta/JSON,
- *      or fallback geocoding if Google returns a name-only query URL
- *   3. Fetch both Traditional Chinese (hl=zh-TW) and Japanese (hl=ja) place names from Google Maps
- *   4. Separate clean place names from trailing street addresses
+ *   2. Extract clean place name + separate address (strictly rejecting URLs as names)
+ *   3. Extract exact coordinates from URL/HTML, or fallback-geocode name & address via Nominatim/Photon
+ *   4. Fetch Japanese original name (name_ja) from Google Maps hl=ja or OSM Nominatim namedetails
  */
 
 const ALLOWED_GMAPS_HOSTS = new Set([
@@ -122,6 +121,23 @@ function decodeSafe(str) {
   return result.trim();
 }
 
+function isGarbageName(str) {
+  if (!str) return true;
+  if (/^https?:\/\//i.test(str) || str.includes('://') || /google\.com\/maps/i.test(str)) {
+    return true;
+  }
+  if (/^Google\s*(Maps|地圖|マップ)?$/i.test(str)) {
+    return true;
+  }
+  if (/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(str)) {
+    return true;
+  }
+  if (/^(Before you continue|Sign in|登入|ログイン|Consent)/i.test(str)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Split a Google Maps label that contains both place name and address,
  * e.g. "名古屋榮弗爾札飯店 · 3 Chome-17-25 Sakae..." or
@@ -133,19 +149,18 @@ function splitNameAndAddress(rawLabel) {
     .replace(/^Google\s*(Maps|地圖|マップ)\s*[-–·|]?\s*/i, '')
     .trim();
 
-  if (!cleaned || /^Google\s*(Maps|地圖|マップ)$/i.test(cleaned)) {
-    return { name: '', address: '' };
-  }
-  if (/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(cleaned)) {
+  if (isGarbageName(cleaned)) {
     return { name: '', address: '' };
   }
 
   // 1. Google Maps og:title separator: "Place Name · Address"
   const dotIdx = cleaned.indexOf(' · ');
   if (dotIdx > 0) {
+    const left = cleaned.slice(0, dotIdx).trim();
+    const right = cleaned.slice(dotIdx + 3).trim();
     return {
-      name: cleaned.slice(0, dotIdx).trim(),
-      address: cleaned.slice(dotIdx + 3).trim(),
+      name: isGarbageName(left) ? '' : left,
+      address: right,
     };
   }
 
@@ -160,8 +175,9 @@ function splitNameAndAddress(rawLabel) {
   for (const re of addrPatterns) {
     const m = cleaned.match(re);
     if (m && m.index > 0) {
+      const left = cleaned.slice(0, m.index).trim();
       return {
-        name: cleaned.slice(0, m.index).trim(),
+        name: isGarbageName(left) ? '' : left,
         address: m[1].trim(),
       };
     }
@@ -290,8 +306,6 @@ function extractEmbeddedMapsUrlFromHtml(html) {
     /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:url["']/i,
     /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"';\s]+)/i,
     /S\.browser_fallback_url=([^;&"'\s]+)/i,
-    /(https:\/\/(?:www\.)?google\.com\/maps\/[^"'\s<>\\]+)/i,
-    /(https:\\\/\\\/(?:www\.)?google\.com\\\/maps\\\/[^"'\s<>]+)/i,
   ];
 
   for (const re of patterns) {
@@ -311,12 +325,46 @@ function extractEmbeddedMapsUrlFromHtml(html) {
     }
   }
 
-  // Prefer URLs containing /maps/place/ or coordinates
   return (
     candidates.find((u) => /!3d|@-?\d|\/maps\/place\//.test(u)) ||
     candidates[0] ||
     ''
   );
+}
+
+/**
+ * Parse individual <meta ...> tags safely so attributes from adjacent tags can never cross-match.
+ */
+function extractMetaNameFromHtml(html) {
+  const metaTags = html.match(/<meta\b[^>]*>/gi) || [];
+  const candidates = [];
+
+  for (const tag of metaTags) {
+    const propMatch = tag.match(/\b(?:property|itemprop)=["']([^"']+)["']/i);
+    const contentMatch = tag.match(/\bcontent=["']([^"']+)["']/i);
+    if (!propMatch || !contentMatch) continue;
+
+    const prop = propMatch[1].toLowerCase();
+    if (prop === 'og:title' || prop === 'name') {
+      const split = splitNameAndAddress(contentMatch[1]);
+      if (split.name) {
+        candidates.push({ priority: prop === 'og:title' ? 1 : 2, ...split });
+      }
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => a.priority - b.priority);
+    return { name: candidates[0].name, address: candidates[0].address };
+  }
+
+  const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (titleMatch && titleMatch[1]) {
+    const split = splitNameAndAddress(titleMatch[1]);
+    if (split.name) return split;
+  }
+
+  return { name: '', address: '' };
 }
 
 function extractFromHtml(html) {
@@ -336,10 +384,8 @@ function extractFromHtml(html) {
     if (parsed.address) address = parsed.address;
   }
 
-  // Unescape JSON-style slashes/ampersands for coordinate regexes
   const normalizedHtml = html.replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&');
 
-  // 1. Embedded Google Maps staticmap URL (center= or markers=)
   if (lat === null || lng === null) {
     const staticPatterns = [
       /maps\.google\.com\/maps\/api\/staticmap\?[^"'\s]*?(?:center|markers)=(?:[^&"'\s]*?(?:%7C|\|))?(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/i,
@@ -359,7 +405,6 @@ function extractFromHtml(html) {
     }
   }
 
-  // 2. Raw !3d<lat>!4d<lng> or @<lat>,<lng> embedded in HTML/JSON
   if (lat === null || lng === null) {
     const htmlParsed = parseGoogleMapsUrl(normalizedHtml);
     if (htmlParsed.lat !== null && htmlParsed.lng !== null) {
@@ -368,7 +413,6 @@ function extractFromHtml(html) {
     }
   }
 
-  // 3. APP_INITIALIZATION_STATE coordinate tuple: [null,null,lat,lng]
   if (lat === null || lng === null) {
     const appStateMatch = normalizedHtml.match(/\[null,null,(-?\d+\.\d{3,}),(-?\d+\.\d{3,})\]/);
     if (appStateMatch) {
@@ -381,25 +425,10 @@ function extractFromHtml(html) {
     }
   }
 
-  // 4. Extract place name & address from og:title, itemprop="name", or <title>
-  const namePatterns = [
-    /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
-    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
-    /<meta[^>]+itemprop=["']name["'][^>]+content=["']([^"']+)["']/i,
-    /<meta[^>]+content=["']([^"']+)["'][^>]+itemprop=["']name["']/i,
-    /<title[^>]*>([^<]+)<\/title>/i,
-  ];
-  for (const re of namePatterns) {
-    const m = html.match(re);
-    if (m && m[1]) {
-      const split = splitNameAndAddress(m[1]);
-      if (split.name) {
-        // Prefer og:title / itemprop="name" over URL path since it respects hl=zh-TW / hl=ja
-        name = split.name;
-        if (split.address && !address) address = split.address;
-        break;
-      }
-    }
+  const meta = extractMetaNameFromHtml(html);
+  if (meta.name) {
+    name = meta.name;
+    if (meta.address && !address) address = meta.address;
   }
 
   return { lat, lng, name, address, nextUrl };
@@ -431,22 +460,106 @@ async function fetchLocalizedMeta(targetUrl, hl, acceptLanguage) {
   return extractFromHtml(html);
 }
 
-async function geocodeFallbackByName(query) {
-  if (!query) return null;
+async function geocodeSingleQuery(query) {
+  if (!query || isGarbageName(query)) return null;
+
+  // 1. Try Nominatim (excellent for Japanese & romanized addresses + returns namedetails)
+  try {
+    const nomResp = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(query)}&namedetails=1&limit=1`,
+      {
+        headers: {
+          'user-agent': 'jp-zh-map-pwa/1.0 (https://github.com/Nealtw/jp-zh-map-pwa)',
+          'accept-language': 'ja,zh-TW;q=0.8',
+        },
+      }
+    );
+    if (nomResp.ok) {
+      const items = await nomResp.json();
+      const first = Array.isArray(items) ? items[0] : null;
+      if (first) {
+        const lat = Number(first.lat);
+        const lng = Number(first.lon);
+        if (isValidLatLng(lat, lng)) {
+          const nd = first.namedetails || {};
+          return {
+            lat,
+            lng,
+            name_ja: nd['name:ja'] || nd.name || '',
+            name_zh: nd['name:zh-Hant'] || nd['name:zh'] || '',
+          };
+        }
+      }
+    }
+  } catch {
+    // fallback to Photon
+  }
+
+  // 2. Fallback to Photon
   try {
     const resp = await fetch(
       `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=1`,
-      { headers: { 'user-agent': 'JPMapPWA/1.0' } }
+      { headers: { 'user-agent': 'jp-zh-map-pwa/1.0' } }
     );
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const feat = data && Array.isArray(data.features) ? data.features[0] : null;
-    if (!feat || !feat.geometry || !Array.isArray(feat.geometry.coordinates)) return null;
-    const [lng, lat] = feat.geometry.coordinates;
-    if (!isValidLatLng(Number(lat), Number(lng))) return null;
-    return { lat: Number(lat), lng: Number(lng) };
+    if (resp.ok) {
+      const data = await resp.json();
+      const feat = data && Array.isArray(data.features) ? data.features[0] : null;
+      if (feat && feat.geometry && Array.isArray(feat.geometry.coordinates)) {
+        const [lng, lat] = feat.geometry.coordinates;
+        if (isValidLatLng(Number(lat), Number(lng))) {
+          return { lat: Number(lat), lng: Number(lng), name_ja: '', name_zh: '' };
+        }
+      }
+    }
   } catch {
-    return null;
+    // ignore
+  }
+
+  return null;
+}
+
+async function geocodeFallback(name, address) {
+  const queries = [];
+  if (name) queries.push(name);
+  if (address) {
+    // Clean Japanese/English mixed address like "3 Chome-17-25 Sakae, Naka Ward, Nagoya, Aichi 460-0008日本"
+    const cleanedAddr = address
+      .replace(/日本$/g, ' Japan')
+      .replace(/(\d+)\s+Chome-/gi, '$1-')
+      .trim();
+    if (cleanedAddr) queries.push(cleanedAddr);
+    if (name && cleanedAddr) queries.push(`${name} ${cleanedAddr}`);
+  }
+
+  for (const q of queries) {
+    const hit = await geocodeSingleQuery(q);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function reverseLookupJapaneseName(lat, lng) {
+  try {
+    const resp = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&zoom=18&namedetails=1`,
+      {
+        headers: {
+          'user-agent': 'jp-zh-map-pwa/1.0 (https://github.com/Nealtw/jp-zh-map-pwa)',
+          'accept-language': 'ja',
+        },
+      }
+    );
+    if (!resp.ok) return '';
+    const data = await resp.json();
+    const nd = (data && data.namedetails) || {};
+    const candidate = nd['name:ja'] || nd.name || '';
+    // Only use if it looks like an actual place/building name (not just a ward/district)
+    if (candidate && data.category && data.category !== 'boundary' && data.category !== 'place') {
+      return candidate.trim();
+    }
+    return '';
+  } catch {
+    return '';
   }
 }
 
@@ -505,21 +618,18 @@ async function resolveGoogleMapsTarget(initialUrl) {
         best.lng = fromHtml.lng;
       }
     }
-    if (fromHtml.name) best.name = fromHtml.name;
+    if (fromHtml.name && !best.name) best.name = fromHtml.name;
     if (fromHtml.address && !best.address) best.address = fromHtml.address;
 
-    // If short link returned an HTML page containing the real google.com/maps URL, follow it once
     if (fromHtml.nextUrl && fromHtml.nextUrl !== resolvedUrl) {
       resolvedUrl = fromHtml.nextUrl;
-      if (best.lat === null || best.lng === null) {
-        const deep = parseGoogleMapsUrl(fromHtml.nextUrl);
-        if (deep.lat !== null && deep.lng !== null) {
-          best.lat = deep.lat;
-          best.lng = deep.lng;
-        }
-        if (deep.name && !best.name) best.name = deep.name;
-        if (deep.address && !best.address) best.address = deep.address;
+      const deep = parseGoogleMapsUrl(fromHtml.nextUrl);
+      if (best.lat === null && deep.lat !== null) {
+        best.lat = deep.lat;
+        best.lng = deep.lng;
       }
+      if (deep.name && !best.name) best.name = deep.name;
+      if (deep.address && !best.address) best.address = deep.address;
     }
   }
 
@@ -540,7 +650,6 @@ async function handleResolveGmaps(request) {
   try {
     let result = await resolveGoogleMapsTarget(targetUrl);
 
-    // Retry without ?g_st=... if maps.app.goo.gl didn't yield coordinates
     if (result.lat === null || result.lng === null) {
       try {
         const parsedTarget = new URL(targetUrl);
@@ -549,7 +658,7 @@ async function handleResolveGmaps(request) {
           const retry = await resolveGoogleMapsTarget(stripped);
           if (retry.lat !== null && retry.lng !== null) {
             result = retry;
-          } else if (retry.name && !result.name) {
+          } else if ((retry.name || retry.address) && !result.name) {
             result = retry;
           }
         }
@@ -558,7 +667,6 @@ async function handleResolveGmaps(request) {
       }
     }
 
-    // Fetch localized Traditional Chinese & Japanese names in parallel from Google Maps
     let nameZh = result.name || '';
     let nameJa = '';
     let address = result.address || '';
@@ -591,13 +699,21 @@ async function handleResolveGmaps(request) {
       }
     }
 
-    // Final fallback: if we extracted a place name (e.g. Android short link redirected to name-only query),
-    // geocode it via Photon so the user still gets an accurate pin
-    if ((result.lat === null || result.lng === null) && (nameJa || nameZh)) {
-      const geo = await geocodeFallbackByName(nameJa || nameZh);
+    // Fallback geocode using clean place name and/or address when Android link has no @lat,lng
+    if ((result.lat === null || result.lng === null) && (nameZh || nameJa || address)) {
+      const geo = await geocodeFallback(nameJa || nameZh, address);
       if (geo) {
         result.lat = geo.lat;
         result.lng = geo.lng;
+        if (!nameJa && geo.name_ja) nameJa = geo.name_ja;
+      }
+    }
+
+    // If Google Maps didn't return a distinct Japanese name (e.g. consent wall), try OSM reverse lookup at exact pin
+    if (result.lat !== null && result.lng !== null && (!nameJa || nameJa === nameZh)) {
+      const osmJa = await reverseLookupJapaneseName(result.lat, result.lng);
+      if (osmJa) {
+        nameJa = osmJa;
       }
     }
 
@@ -606,6 +722,8 @@ async function handleResolveGmaps(request) {
         {
           error: '無法從該連結解析出經緯度座標，請確認是否為單一地點的 Google Maps 連結。',
           resolvedUrl: result.resolvedUrl,
+          parsedName: nameZh,
+          parsedAddress: address,
         },
         422
       );
@@ -616,7 +734,7 @@ async function handleResolveGmaps(request) {
       lng: result.lng,
       name: nameZh || nameJa || '',
       name_zh: nameZh || nameJa || '',
-      name_ja: nameJa || nameZh || '',
+      name_ja: nameJa || '',
       address,
       resolvedUrl: result.resolvedUrl,
     });
