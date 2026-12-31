@@ -882,6 +882,40 @@
     return result.trim();
   }
 
+  function splitPlaceNameAndAddress(rawLabel) {
+    const cleaned = decodePlaceLabel(rawLabel)
+      .replace(/\s*[-–|]\s*Google\s*(Maps|地圖|マップ).*$/i, '')
+      .trim();
+    if (!cleaned) return { name: '', address: '' };
+
+    const dotIdx = cleaned.indexOf(' · ');
+    if (dotIdx > 0) {
+      return {
+        name: cleaned.slice(0, dotIdx).trim(),
+        address: cleaned.slice(dotIdx + 3).trim(),
+      };
+    }
+
+    const addrPatterns = [
+      /\s+(〒\d{3}-\d{4}.*)$/,
+      /\s+(日本[、,\s].*)$/,
+      /\s+(\d+\s+Chome-.*)$/i,
+      /\s+(\d+-\d+-\d+.*)$/,
+      /\s+(\d+丁目.*)$/,
+    ];
+    for (const re of addrPatterns) {
+      const m = cleaned.match(re);
+      if (m && m.index > 0) {
+        return {
+          name: cleaned.slice(0, m.index).trim(),
+          address: m[1].trim(),
+        };
+      }
+    }
+
+    return { name: cleaned, address: '' };
+  }
+
   function parseDirectCoordsOrUrl(rawText) {
     const trimmed = rawText.trim();
 
@@ -891,13 +925,14 @@
       const lat = parseFloat(bareCoord[1]);
       const lng = parseFloat(bareCoord[2]);
       if (lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
-        return { lat, lng, name: '' };
+        return { lat, lng, name: '', address: '', isBareCoord: true };
       }
     }
 
     let lat = null;
     let lng = null;
     let name = '';
+    let address = '';
 
     const pinMatch = trimmed.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
     if (pinMatch) {
@@ -924,14 +959,19 @@
           lat = parseFloat(m[1]);
           lng = parseFloat(m[2]);
         } else if (!name && (key === 'q' || key === 'query') && !/^loc:/i.test(val)) {
-          name = decodePlaceLabel(val);
+          const split = splitPlaceNameAndAddress(val);
+          if (split.name) {
+            name = split.name;
+            address = split.address;
+          }
         }
       }
       const placeMatch = parsed.pathname.match(/\/maps\/place\/([^/]+)/);
       if (placeMatch && placeMatch[1]) {
-        const decoded = decodePlaceLabel(placeMatch[1]);
-        if (decoded && !/^-?\d+(\.\d+)?,\s*-?\d+(\.\d+)?$/.test(decoded)) {
-          name = decoded;
+        const split = splitPlaceNameAndAddress(placeMatch[1]);
+        if (split.name && !/^-?\d+(\.\d+)?,\s*-?\d+(\.\d+)?$/.test(split.name)) {
+          name = split.name;
+          if (split.address) address = split.address;
         }
       }
     } catch {
@@ -948,7 +988,7 @@
       lng >= -180 &&
       lng <= 180
     ) {
-      return { lat, lng, name };
+      return { lat, lng, name, address, isBareCoord: false };
     }
 
     return null;
@@ -958,58 +998,81 @@
     const trimmed = rawText.trim();
     if (!trimmed) return;
 
-    // 1. Try local parsing first (works offline & for full Google Maps URLs or coordinates)
     const direct = parseDirectCoordsOrUrl(trimmed);
-    if (direct) {
-      const labelName = direct.name || fallbackTitle || 'Google Maps 地點';
+
+    // 1. Bare coordinates ("35.1709, 136.9094") -> handle locally immediately
+    if (direct && direct.isBareCoord) {
+      const labelName = fallbackTitle || '自訂座標地點';
       showPreviewPlace({
         id: `gmaps-${Date.now()}`,
         name_zh: labelName,
-        name_ja: labelName,
+        name_ja: '',
         category: UI_TEXT[currentLang].gmapsCategory,
         lat: direct.lat,
         lng: direct.lng,
-        note: '從 Google Maps 連結匯入，點下方「加入自訂景點」即可永久收藏。',
+        note: '點下方「加入自訂景點」即可永久收藏。',
       });
+      closeGmapsModal();
       return;
     }
 
-    // 2. Otherwise extract URL and resolve short link (maps.app.goo.gl) via Cloudflare Worker
+    // 2. For any Google Maps URL (both short maps.app.goo.gl and full google.com/maps),
+    //    query Cloudflare Worker first so we get BOTH zh-TW & ja names + clean address.
     const urlStr = extractUrlFromText(trimmed);
     if (!urlStr) {
       showToast('找不到有效的 Google Maps 連結或座標', 3000);
       return;
     }
 
-    showToast(UI_TEXT[currentLang].resolvingLink, 4000);
+    showToast(UI_TEXT[currentLang].resolvingLink, 5000);
     gmapsSubmitBtn.disabled = true;
+    gmapsPasteBtn.disabled = true;
 
     try {
       const resp = await fetch(`${RESOLVE_GMAPS_API}?url=${encodeURIComponent(urlStr)}`);
       const contentType = resp.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        throw new Error('短網址解析需部署至 Cloudflare Workers 才會啟用（或請改貼完整網址／座標）');
+        throw new Error('短網址解析需部署至 Cloudflare Workers 才會啟用');
       }
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || `解析失敗 (${resp.status})`);
       }
 
-      const labelName = data.name || fallbackTitle || 'Google Maps 地點';
+      const nameZh = decodePlaceLabel(data.name_zh || data.name || '') || fallbackTitle || 'Google Maps 地點';
+      const nameJa = decodePlaceLabel(data.name_ja || '');
+      const address = decodePlaceLabel(data.address || '');
+
       showPreviewPlace({
         id: `gmaps-${Date.now()}`,
-        name_zh: labelName,
-        name_ja: labelName,
+        name_zh: nameZh,
+        name_ja: nameJa,
         category: UI_TEXT[currentLang].gmapsCategory,
         lat: Number(data.lat),
         lng: Number(data.lng),
-        note: '從 Google Maps 連結匯入，點下方「加入自訂景點」即可永久收藏。',
+        note: address || '從 Google Maps 連結匯入，點下方「加入自訂景點」即可永久收藏。',
       });
       closeGmapsModal();
     } catch (err) {
-      showToast(err.message || '無法解析 Google Maps 連結', 4200);
+      // Offline or local-server fallback if full URL already had coordinates
+      if (direct) {
+        const labelName = direct.name || fallbackTitle || 'Google Maps 地點';
+        showPreviewPlace({
+          id: `gmaps-${Date.now()}`,
+          name_zh: labelName,
+          name_ja: '',
+          category: UI_TEXT[currentLang].gmapsCategory,
+          lat: direct.lat,
+          lng: direct.lng,
+          note: direct.address || '從 Google Maps 連結匯入，點下方「加入自訂景點」即可永久收藏。',
+        });
+        closeGmapsModal();
+      } else {
+        showToast(err.message || '無法解析 Google Maps 連結', 4500);
+      }
     } finally {
       gmapsSubmitBtn.disabled = false;
+      gmapsPasteBtn.disabled = false;
     }
   }
 
@@ -1228,10 +1291,6 @@
         return;
       }
       gmapsInput.value = text;
-      const direct = parseDirectCoordsOrUrl(text);
-      if (direct) {
-        closeGmapsModal();
-      }
       await importGoogleMapsText(text);
     } catch {
       showToast('請允許剪貼簿權限，或直接長按貼上到輸入框', 3000);
@@ -1243,10 +1302,6 @@
     event.preventDefault();
     const text = gmapsInput.value.trim();
     if (!text) return;
-    const direct = parseDirectCoordsOrUrl(text);
-    if (direct) {
-      closeGmapsModal();
-    }
     await importGoogleMapsText(text);
   });
 

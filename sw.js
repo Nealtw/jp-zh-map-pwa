@@ -1,10 +1,10 @@
-const CACHE_NAME = 'jp-zh-map-pwa-v4';
+const CACHE_NAME = 'jp-zh-map-pwa-v5';
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './style.css?v=3',
-  './app.js?v=3',
+  './app.js?v=4',
   './manifest.json',
   './data/places.json',
   './icons/icon.svg',

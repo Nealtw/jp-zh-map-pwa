@@ -1,9 +1,12 @@
 /**
  * Cloudflare Worker:
  * - Serves static PWA assets via env.ASSETS
- * - Provides /api/resolve-gmaps to safely expand Google Maps share links (e.g. maps.app.goo.gl?g_st=ac)
- *   step-by-step across redirects, unwrap consent.google.com, extract coordinates from URL or HTML
- *   (including staticmap center / APP_INITIALIZATION_STATE), and cleanly decode UTF-8 / HTML entities.
+ * - Provides /api/resolve-gmaps to:
+ *   1. Expand Google Maps short links (including Android maps.app.goo.gl?g_st=ac)
+ *   2. Extract exact coordinates from redirect Location headers, HTML staticmap/meta/JSON,
+ *      or fallback geocoding if Google returns a name-only query URL
+ *   3. Fetch both Traditional Chinese (hl=zh-TW) and Japanese (hl=ja) place names from Google Maps
+ *   4. Separate clean place names from trailing street addresses
  */
 
 const ALLOWED_GMAPS_HOSTS = new Set([
@@ -48,11 +51,10 @@ function isAllowedGoogleMapsUrl(rawUrl) {
 
 function fixLatin1Mojibake(str) {
   if (!str) return '';
-  // Check if all characters are in 0x00..0xFF and contain high bytes (>= 0x80)
   let hasHighByte = false;
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
-    if (code > 0xff) return str; // Already contains proper Unicode (e.g. CJK)
+    if (code > 0xff) return str;
     if (code >= 0x80) hasHighByte = true;
   }
   if (!hasHighByte) return str;
@@ -62,8 +64,7 @@ function fixLatin1Mojibake(str) {
     for (let i = 0; i < str.length; i++) {
       bytes[i] = str.charCodeAt(i);
     }
-    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return decoded;
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
     return str;
   }
@@ -104,7 +105,7 @@ function decodeUnicodeEscapes(str) {
 
 function decodeSafe(str) {
   if (!str) return '';
-  let result = str.replace(/\+/g, ' ');
+  let result = String(str).replace(/\+/g, ' ');
   for (let pass = 0; pass < 2; pass++) {
     if (!/%[0-9A-Fa-f]{2}/.test(result)) break;
     try {
@@ -121,17 +122,52 @@ function decodeSafe(str) {
   return result.trim();
 }
 
-function cleanPlaceName(rawName) {
-  if (!rawName) return '';
-  let cleaned = decodeSafe(rawName)
-    .replace(/\s*[-–·|]\s*Google\s*(Maps|地圖|マップ).*$/i, '')
+/**
+ * Split a Google Maps label that contains both place name and address,
+ * e.g. "名古屋榮弗爾札飯店 · 3 Chome-17-25 Sakae..." or
+ * "名古屋榮弗爾札飯店 3 Chome-17-25 Sakae, Naka Ward, Nagoya, Aichi 460-0008日本"
+ */
+function splitNameAndAddress(rawLabel) {
+  const cleaned = decodeSafe(rawLabel)
+    .replace(/\s*[-–|]\s*Google\s*(Maps|地圖|マップ).*$/i, '')
     .replace(/^Google\s*(Maps|地圖|マップ)\s*[-–·|]?\s*/i, '')
     .trim();
 
-  if (!cleaned) return '';
-  if (/^Google\s*(Maps|地圖|マップ)$/i.test(cleaned)) return '';
-  if (/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(cleaned)) return '';
-  return cleaned;
+  if (!cleaned || /^Google\s*(Maps|地圖|マップ)$/i.test(cleaned)) {
+    return { name: '', address: '' };
+  }
+  if (/^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(cleaned)) {
+    return { name: '', address: '' };
+  }
+
+  // 1. Google Maps og:title separator: "Place Name · Address"
+  const dotIdx = cleaned.indexOf(' · ');
+  if (dotIdx > 0) {
+    return {
+      name: cleaned.slice(0, dotIdx).trim(),
+      address: cleaned.slice(dotIdx + 3).trim(),
+    };
+  }
+
+  // 2. Trailing Japanese / English address inside /maps/place/<Name+Address>/
+  const addrPatterns = [
+    /\s+(〒\d{3}-\d{4}.*)$/,
+    /\s+(日本[、,\s].*)$/,
+    /\s+(\d+\s+Chome-.*)$/i,
+    /\s+(\d+-\d+-\d+.*)$/,
+    /\s+(\d+丁目.*)$/,
+  ];
+  for (const re of addrPatterns) {
+    const m = cleaned.match(re);
+    if (m && m.index > 0) {
+      return {
+        name: cleaned.slice(0, m.index).trim(),
+        address: m[1].trim(),
+      };
+    }
+  }
+
+  return { name: cleaned, address: '' };
 }
 
 function isValidLatLng(lat, lng) {
@@ -168,8 +204,8 @@ function parseGoogleMapsUrl(rawUrl) {
   let lat = null;
   let lng = null;
   let name = '';
+  let address = '';
 
-  // Also inspect a percent-decoded copy for encoded !3d / !4d / @lat,lng
   let decodedForRegex = unwrapped;
   try {
     decodedForRegex = decodeURIComponent(unwrapped);
@@ -178,7 +214,6 @@ function parseGoogleMapsUrl(rawUrl) {
   }
 
   for (const candidate of [unwrapped, decodedForRegex]) {
-    // 1. Exact pin coordinates in data parameter: !3d<lat>!4d<lng>
     if (lat === null || lng === null) {
       const pinMatch = candidate.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
       if (pinMatch) {
@@ -191,7 +226,6 @@ function parseGoogleMapsUrl(rawUrl) {
       }
     }
 
-    // 2. Viewport / center coordinates: @<lat>,<lng>
     if (lat === null || lng === null) {
       const atMatch = candidate.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
       if (atMatch) {
@@ -205,7 +239,6 @@ function parseGoogleMapsUrl(rawUrl) {
     }
   }
 
-  // 3. Query params & /maps/place/<Name>/
   try {
     const parsed = new URL(unwrapped);
     for (const key of ['q', 'll', 'query', 'destination', 'center', 'sll', 'daddr']) {
@@ -220,15 +253,20 @@ function parseGoogleMapsUrl(rawUrl) {
           lng = b;
         }
       } else if (!name && (key === 'q' || key === 'query') && !/^loc:/i.test(val)) {
-        name = cleanPlaceName(val);
+        const split = splitNameAndAddress(val);
+        if (split.name) {
+          name = split.name;
+          address = split.address;
+        }
       }
     }
 
     const placeMatch = parsed.pathname.match(/\/maps\/place\/([^/]+)/);
     if (placeMatch && placeMatch[1]) {
-      const candidateName = cleanPlaceName(placeMatch[1]);
-      if (candidateName) {
-        name = candidateName;
+      const split = splitNameAndAddress(placeMatch[1]);
+      if (split.name) {
+        name = split.name;
+        if (split.address) address = split.address;
       }
     }
   } catch {
@@ -239,68 +277,100 @@ function parseGoogleMapsUrl(rawUrl) {
     lat: isValidLatLng(lat, lng) ? lat : null,
     lng: isValidLatLng(lat, lng) ? lng : null,
     name,
+    address,
   };
+}
+
+function extractEmbeddedMapsUrlFromHtml(html) {
+  const candidates = [];
+
+  const patterns = [
+    /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
+    /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:url["']/i,
+    /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"';\s]+)/i,
+    /S\.browser_fallback_url=([^;&"'\s]+)/i,
+    /(https:\/\/(?:www\.)?google\.com\/maps\/[^"'\s<>\\]+)/i,
+    /(https:\\\/\\\/(?:www\.)?google\.com\\\/maps\\\/[^"'\s<>]+)/i,
+  ];
+
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (!m || !m[1]) continue;
+    let urlStr = decodeHtmlEntities(m[1]).replace(/\\\//g, '/').replace(/\\u0026/g, '&').trim();
+    if (urlStr.startsWith('http%3A') || urlStr.startsWith('https%3A')) {
+      try {
+        urlStr = decodeURIComponent(urlStr);
+      } catch {
+        // ignore
+      }
+    }
+    urlStr = unwrapConsentUrl(urlStr);
+    if (isAllowedGoogleMapsUrl(urlStr) && urlStr.includes('/maps')) {
+      candidates.push(urlStr);
+    }
+  }
+
+  // Prefer URLs containing /maps/place/ or coordinates
+  return (
+    candidates.find((u) => /!3d|@-?\d|\/maps\/place\//.test(u)) ||
+    candidates[0] ||
+    ''
+  );
 }
 
 function extractFromHtml(html) {
   let lat = null;
   let lng = null;
   let name = '';
-  let nextUrl = '';
+  let address = '';
+  const nextUrl = extractEmbeddedMapsUrlFromHtml(html);
 
-  // 1. Check canonical / og:url / meta refresh for full google.com/maps URL
-  const urlPatterns = [
-    /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
-    /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i,
-    /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"';\s]+)/i,
-  ];
-  for (const re of urlPatterns) {
-    const m = html.match(re);
-    if (m && m[1]) {
-      const candidate = decodeHtmlEntities(m[1]).trim();
-      if (isAllowedGoogleMapsUrl(candidate)) {
-        const parsed = parseGoogleMapsUrl(candidate);
-        if (parsed.lat !== null && parsed.lng !== null) {
-          lat = parsed.lat;
-          lng = parsed.lng;
-        }
-        if (parsed.name && !name) {
-          name = parsed.name;
-        }
-        if (!nextUrl && candidate.includes('/maps/')) {
-          nextUrl = candidate;
+  if (nextUrl) {
+    const parsed = parseGoogleMapsUrl(nextUrl);
+    if (parsed.lat !== null && parsed.lng !== null) {
+      lat = parsed.lat;
+      lng = parsed.lng;
+    }
+    if (parsed.name) name = parsed.name;
+    if (parsed.address) address = parsed.address;
+  }
+
+  // Unescape JSON-style slashes/ampersands for coordinate regexes
+  const normalizedHtml = html.replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&');
+
+  // 1. Embedded Google Maps staticmap URL (center= or markers=)
+  if (lat === null || lng === null) {
+    const staticPatterns = [
+      /maps\.google\.com\/maps\/api\/staticmap\?[^"'\s]*?(?:center|markers)=(?:[^&"'\s]*?(?:%7C|\|))?(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/i,
+      /[?&]center=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/i,
+    ];
+    for (const re of staticPatterns) {
+      const m = normalizedHtml.match(re);
+      if (m) {
+        const a = parseFloat(m[1]);
+        const b = parseFloat(m[2]);
+        if (isValidLatLng(a, b)) {
+          lat = a;
+          lng = b;
+          break;
         }
       }
     }
   }
 
-  // 2. Check embedded Google Maps staticmap URL in og:image / itemprop="image"
+  // 2. Raw !3d<lat>!4d<lng> or @<lat>,<lng> embedded in HTML/JSON
   if (lat === null || lng === null) {
-    const staticMapMatch = html.match(
-      /maps\.google\.com\/maps\/api\/staticmap\?[^"'\s]*?center=(-?\d+(?:\.\d+)?)(?:%2C|,)(-?\d+(?:\.\d+)?)/i
-    );
-    if (staticMapMatch) {
-      const a = parseFloat(staticMapMatch[1]);
-      const b = parseFloat(staticMapMatch[2]);
-      if (isValidLatLng(a, b)) {
-        lat = a;
-        lng = b;
-      }
-    }
-  }
-
-  // 3. Check raw !3d<lat>!4d<lng> or @<lat>,<lng> embedded in HTML/JSON
-  if (lat === null || lng === null) {
-    const htmlParsed = parseGoogleMapsUrl(html);
+    const htmlParsed = parseGoogleMapsUrl(normalizedHtml);
     if (htmlParsed.lat !== null && htmlParsed.lng !== null) {
       lat = htmlParsed.lat;
       lng = htmlParsed.lng;
     }
   }
 
-  // 4. Check APP_INITIALIZATION_STATE coordinate triple: [null,null,lat,lng]
+  // 3. APP_INITIALIZATION_STATE coordinate tuple: [null,null,lat,lng]
   if (lat === null || lng === null) {
-    const appStateMatch = html.match(/\[null,null,(-?\d+\.\d{3,}),(-?\d+\.\d{3,})\]/);
+    const appStateMatch = normalizedHtml.match(/\[null,null,(-?\d+\.\d{3,}),(-?\d+\.\d{3,})\]/);
     if (appStateMatch) {
       const a = parseFloat(appStateMatch[1]);
       const b = parseFloat(appStateMatch[2]);
@@ -311,41 +381,79 @@ function extractFromHtml(html) {
     }
   }
 
-  // 5. Extract place name from og:title, itemprop="name", or <title>
-  if (!name) {
-    const namePatterns = [
-      /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
-      /<meta[^>]+itemprop=["']name["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+itemprop=["']name["']/i,
-      /<title[^>]*>([^<]+)<\/title>/i,
-    ];
-    for (const re of namePatterns) {
-      const m = html.match(re);
-      if (m && m[1]) {
-        const cleaned = cleanPlaceName(m[1]);
-        if (cleaned) {
-          name = cleaned;
-          break;
-        }
+  // 4. Extract place name & address from og:title, itemprop="name", or <title>
+  const namePatterns = [
+    /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
+    /<meta[^>]+itemprop=["']name["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+itemprop=["']name["']/i,
+    /<title[^>]*>([^<]+)<\/title>/i,
+  ];
+  for (const re of namePatterns) {
+    const m = html.match(re);
+    if (m && m[1]) {
+      const split = splitNameAndAddress(m[1]);
+      if (split.name) {
+        // Prefer og:title / itemprop="name" over URL path since it respects hl=zh-TW / hl=ja
+        name = split.name;
+        if (split.address && !address) address = split.address;
+        break;
       }
     }
   }
 
-  return { lat, lng, name, nextUrl };
+  return { lat, lng, name, address, nextUrl };
+}
+
+function withLangParam(rawUrl, hl) {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set('hl', hl);
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+async function fetchLocalizedMeta(targetUrl, hl, acceptLanguage) {
+  const urlWithLang = withLangParam(targetUrl, hl);
+  const resp = await fetch(urlWithLang, {
+    method: 'GET',
+    redirect: 'follow',
+    headers: {
+      'user-agent': BROWSER_UA,
+      'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'accept-language': acceptLanguage,
+    },
+  });
+  if (!resp.ok) return null;
+  const html = await resp.text();
+  return extractFromHtml(html);
+}
+
+async function geocodeFallbackByName(query) {
+  if (!query) return null;
+  try {
+    const resp = await fetch(
+      `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=1`,
+      { headers: { 'user-agent': 'JPMapPWA/1.0' } }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const feat = data && Array.isArray(data.features) ? data.features[0] : null;
+    if (!feat || !feat.geometry || !Array.isArray(feat.geometry.coordinates)) return null;
+    const [lng, lat] = feat.geometry.coordinates;
+    if (!isValidLatLng(Number(lat), Number(lng))) return null;
+    return { lat: Number(lat), lng: Number(lng) };
+  } catch {
+    return null;
+  }
 }
 
 async function resolveGoogleMapsTarget(initialUrl) {
   let currentUrl = unwrapConsentUrl(initialUrl);
   let best = parseGoogleMapsUrl(currentUrl);
   let resolvedUrl = currentUrl;
-
-  if (best.lat !== null && best.lng !== null && best.name) {
-    return { ...best, resolvedUrl };
-  }
-
-  // Step-by-step manual redirect following so we capture intermediate Location headers
-  // BEFORE any consent.google.com redirect drops them.
   let finalResponse = null;
 
   for (let hop = 0; hop < 8; hop++) {
@@ -375,13 +483,8 @@ async function resolveGoogleMapsTarget(initialUrl) {
         best.lat = parsed.lat;
         best.lng = parsed.lng;
       }
-      if (parsed.name && !best.name) {
-        best.name = parsed.name;
-      }
-
-      if (best.lat !== null && best.lng !== null && best.name) {
-        return { ...best, resolvedUrl };
-      }
+      if (parsed.name && !best.name) best.name = parsed.name;
+      if (parsed.address && !best.address) best.address = parsed.address;
 
       currentUrl = nextUrl;
       continue;
@@ -392,7 +495,7 @@ async function resolveGoogleMapsTarget(initialUrl) {
     break;
   }
 
-  if (finalResponse && (best.lat === null || best.lng === null || !best.name)) {
+  if (finalResponse) {
     const html = await finalResponse.text();
     const fromHtml = extractFromHtml(html);
 
@@ -402,11 +505,21 @@ async function resolveGoogleMapsTarget(initialUrl) {
         best.lng = fromHtml.lng;
       }
     }
-    if (!best.name && fromHtml.name) {
-      best.name = fromHtml.name;
-    }
-    if (fromHtml.nextUrl) {
+    if (fromHtml.name) best.name = fromHtml.name;
+    if (fromHtml.address && !best.address) best.address = fromHtml.address;
+
+    // If short link returned an HTML page containing the real google.com/maps URL, follow it once
+    if (fromHtml.nextUrl && fromHtml.nextUrl !== resolvedUrl) {
       resolvedUrl = fromHtml.nextUrl;
+      if (best.lat === null || best.lng === null) {
+        const deep = parseGoogleMapsUrl(fromHtml.nextUrl);
+        if (deep.lat !== null && deep.lng !== null) {
+          best.lat = deep.lat;
+          best.lng = deep.lng;
+        }
+        if (deep.name && !best.name) best.name = deep.name;
+        if (deep.address && !best.address) best.address = deep.address;
+      }
     }
   }
 
@@ -425,10 +538,9 @@ async function handleResolveGmaps(request) {
   }
 
   try {
-    // First attempt with original URL; if maps.app.goo.gl has ?g_st=... and fails,
-    // retry without query string (strips app-link deep-link hint ?g_st=ac / ?g_st=ic).
     let result = await resolveGoogleMapsTarget(targetUrl);
 
+    // Retry without ?g_st=... if maps.app.goo.gl didn't yield coordinates
     if (result.lat === null || result.lng === null) {
       try {
         const parsedTarget = new URL(targetUrl);
@@ -437,10 +549,55 @@ async function handleResolveGmaps(request) {
           const retry = await resolveGoogleMapsTarget(stripped);
           if (retry.lat !== null && retry.lng !== null) {
             result = retry;
+          } else if (retry.name && !result.name) {
+            result = retry;
           }
         }
       } catch {
         // ignore
+      }
+    }
+
+    // Fetch localized Traditional Chinese & Japanese names in parallel from Google Maps
+    let nameZh = result.name || '';
+    let nameJa = '';
+    let address = result.address || '';
+
+    const canonicalMapsUrl =
+      result.resolvedUrl && isAllowedGoogleMapsUrl(result.resolvedUrl) && result.resolvedUrl.includes('/maps')
+        ? result.resolvedUrl
+        : targetUrl;
+
+    const [zhRes, jaRes] = await Promise.allSettled([
+      fetchLocalizedMeta(canonicalMapsUrl, 'zh-TW', 'zh-TW,zh;q=0.9'),
+      fetchLocalizedMeta(canonicalMapsUrl, 'ja', 'ja,en;q=0.8'),
+    ]);
+
+    if (zhRes.status === 'fulfilled' && zhRes.value) {
+      if (zhRes.value.name) nameZh = zhRes.value.name;
+      if (zhRes.value.address && !address) address = zhRes.value.address;
+      if (result.lat === null && zhRes.value.lat !== null) {
+        result.lat = zhRes.value.lat;
+        result.lng = zhRes.value.lng;
+      }
+    }
+
+    if (jaRes.status === 'fulfilled' && jaRes.value) {
+      if (jaRes.value.name) nameJa = jaRes.value.name;
+      if (jaRes.value.address && !address) address = jaRes.value.address;
+      if (result.lat === null && jaRes.value.lat !== null) {
+        result.lat = jaRes.value.lat;
+        result.lng = jaRes.value.lng;
+      }
+    }
+
+    // Final fallback: if we extracted a place name (e.g. Android short link redirected to name-only query),
+    // geocode it via Photon so the user still gets an accurate pin
+    if ((result.lat === null || result.lng === null) && (nameJa || nameZh)) {
+      const geo = await geocodeFallbackByName(nameJa || nameZh);
+      if (geo) {
+        result.lat = geo.lat;
+        result.lng = geo.lng;
       }
     }
 
@@ -457,7 +614,10 @@ async function handleResolveGmaps(request) {
     return jsonResponse({
       lat: result.lat,
       lng: result.lng,
-      name: result.name || '',
+      name: nameZh || nameJa || '',
+      name_zh: nameZh || nameJa || '',
+      name_ja: nameJa || nameZh || '',
+      address,
       resolvedUrl: result.resolvedUrl,
     });
   } catch (err) {
