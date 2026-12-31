@@ -1,10 +1,10 @@
-const CACHE_NAME = 'jp-zh-map-pwa-v2';
+const CACHE_NAME = 'jp-zh-map-pwa-v3';
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css',
-  './app.js',
+  './style.css?v=2',
+  './app.js?v=2',
   './manifest.json',
   './data/places.json',
   './icons/icon.svg',
@@ -52,46 +52,42 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for places.json so updated default spots appear immediately when online
-  if (url.origin === self.location.origin && url.pathname.endsWith('/data/places.json')) {
+  // Network-first for all same-origin files so deployments show up immediately when online,
+  // while still falling back to cache offline.
+  if (url.origin === self.location.origin) {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response.ok) {
+          if (response && response.ok) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }
           return response;
         })
-        .catch(() => caches.match(request))
+        .catch(async () => {
+          const cached = await caches.match(request);
+          if (cached) return cached;
+          if (request.mode === 'navigate') {
+            return caches.match('./index.html');
+          }
+          return Response.error();
+        })
     );
     return;
   }
 
-  // For navigation requests with query params (e.g. share_target ?url=... or ?import=...),
-  // fall back to cached index.html when offline.
-  if (request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request).catch(() => caches.match('./index.html'))
-    );
-    return;
-  }
-
-  // Cache-first with background refresh for App Shell & CDN library assets
-  if (url.origin === self.location.origin || url.hostname === 'unpkg.com') {
+  // Cache-first for immutable CDN library assets (unpkg MapLibre GL JS)
+  if (url.hostname === 'unpkg.com') {
     event.respondWith(
       caches.match(request).then((cached) => {
-        const networkFetch = fetch(request)
-          .then((response) => {
-            if (response && (response.ok || response.type === 'opaque')) {
-              const copy = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-            }
-            return response;
-          })
-          .catch(() => cached);
-
-        return cached || networkFetch;
+        if (cached) return cached;
+        return fetch(request).then((response) => {
+          if (response && (response.ok || response.type === 'opaque')) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        });
       })
     );
   }
