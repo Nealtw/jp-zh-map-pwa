@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#d94136" />
+  <meta name="description" content="輕量化日本旅遊雙語地圖 PWA，一鍵即時切換繁體中文與日文原名地標。" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="日本雙語地圖" />
+
+  <title>日本旅遊雙語地圖</title>
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+
+  <!-- MapLibre GL JS (CDN, zero API key required) -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"
+    crossorigin="anonymous"
+  />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Full-viewport Map Container -->
+    <div id="map" role="application" aria-label="日本雙語旅遊地圖"></div>
+
+    <!-- Top-Left: Saved Places Quick Toggle -->
+    <div class="floating-top-left">
+      <button
+        id="places-toggle"
+        type="button"
+        class="pill-btn"
+        aria-expanded="false"
+        aria-controls="places-drawer"
+      >
+        <span class="pill-icon" aria-hidden="true">📍</span>
+        <span id="places-toggle-label">景點</span>
+        <span id="places-count" class="badge">0</span>
+      </button>
+    </div>
+
+    <!-- Top-Right: Floating Bilingual Toggle (中 / 日) -->
+    <div class="floating-top-right">
+      <div
+        id="lang-toggle"
+        class="lang-toggle"
+        role="group"
+        aria-label="地圖語言切換"
+      >
+        <button
+          type="button"
+          class="lang-btn active"
+          data-lang="zh"
+          aria-pressed="true"
+        >
+          中
+        </button>
+        <button
+          type="button"
+          class="lang-btn"
+          data-lang="ja"
+          aria-pressed="false"
+        >
+          日
+        </button>
+      </div>
+    </div>
+
+    <!-- Places List Drawer -->
+    <aside
+      id="places-drawer"
+      class="places-drawer"
+      aria-label="自訂景點清單"
+      hidden
+    >
+      <div class="drawer-header">
+        <h2 id="drawer-title">自訂景點</h2>
+        <button
+          id="drawer-close"
+          type="button"
+          class="icon-close-btn"
+          aria-label="關閉景點清單"
+        >
+          ✕
+        </button>
+      </div>
+      <ul id="places-list" class="places-list"></ul>
+    </aside>
+
+    <!-- Bottom Sheet for Selected Place -->
+    <div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
+    <section
+      id="place-sheet"
+      class="bottom-sheet"
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby="sheet-title"
+      aria-hidden="true"
+    >
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <div class="sheet-title-group">
+          <span id="sheet-category" class="category-chip">景點</span>
+          <h2 id="sheet-title" class="sheet-title"></h2>
+          <p id="sheet-subtitle" class="sheet-subtitle"></p>
+        </div>
+        <button
+          id="sheet-close"
+          type="button"
+          class="icon-close-btn"
+          aria-label="關閉景點資訊"
+        >
+          ✕
+        </button>
+      </div>
+      <p id="sheet-note" class="sheet-note"></p>
+      <div class="sheet-actions">
+        <a
+          id="sheet-nav-btn"
+          class="nav-btn"
+          href="#"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span aria-hidden="true">🧭</span>
+          <span id="sheet-nav-label">用 Google Maps 導航</span>
+        </a>
+      </div>
+    </section>
+
+    <!-- Lightweight Status Toast -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script
+    src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"
+    crossorigin="anonymous"
+  ></script>
+  <script src="./app.js" defer></script>
+</body>
+</html>
